@@ -1,0 +1,281 @@
+namespace mcp
+
+// Unit tests for the pure protocol helpers plus stdio framing tests using the in-memory
+// `std.sys.Stdio.Capture` layer.
+
+priv fn is_notification(line: str) -> bool {
+    match parse_line(line) {
+        .Notification => true
+        .Request(_) => false
+        .Error(_) => false
+    }
+}
+
+priv fn pending_text(pending: std.bytes.Bytes) -> str {
+    pending.to_str() catch { std.Malformed { .. } => "<malformed utf-8>" }
+}
+
+priv fn captured_stdout() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "<malformed utf-8>" }
+}
+
+priv fn parse_error(line: str) -> str {
+    match parse_line(line) {
+        .Error(response) => response
+        .Request(_) => "<request>"
+        .Notification => "<notification>"
+    }
+}
+
+priv fn tool_call_ok(params: str) -> ToolCall {
+    match parse_tool_call(params) {
+        .Ok(tc) => tc
+        .Invalid(message) => ToolCall { name: "<invalid>", arguments_json: message }
+    }
+}
+
+priv fn tool_call_err(params: str) -> str {
+    match parse_tool_call(params) {
+        .Ok(_) => "<ok>"
+        .Invalid(message) => message
+    }
+}
+
+priv fn req(id_raw: str, method: str, params_json: str) -> Request {
+    Request { id_raw: id_raw.clone(), method: method.clone(), params_json: params_json.clone() }
+}
+
+test "parse_line extracts request fields and preserves raw id and params" {
+    match parse_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}") {
+        .Request(r) => {
+            assert r.id_raw == "1"
+            assert r.method == "initialize"
+            assert r.params_json == "{\"protocolVersion\":\"2025-03-26\"}"
+        }
+        .Notification => assert false
+        .Error(e) => assert false
+    }
+
+    match parse_line("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"ping\"}") {
+        .Request(r) => {
+            assert r.id_raw == "\"abc\""
+            assert r.method == "ping"
+            assert r.params_json == "null"
+        }
+        .Notification => assert false
+        .Error(e) => assert false
+    }
+
+    match parse_line("{\"id\":7,\"method\":\"tools/list\",\"params\":[1,2]}") {
+        .Request(r) => {
+            assert r.id_raw == "7"
+            assert r.method == "tools/list"
+            assert r.params_json == "[1,2]"
+        }
+        .Notification => assert false
+        .Error(e) => assert false
+    }
+
+    match parse_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") {
+        .Request(r) => {
+            assert r.id_raw == "null"
+            assert r.method == "ping"
+            assert r.params_json == "null"
+        }
+        .Notification => assert false
+        .Error(e) => assert false
+    }
+
+    match parse_line("{\"jsonrpc\":\"2.0\",\"id\":-3.5,\"method\":\"ping\",\"params\":\"x\"}") {
+        .Request(r) => {
+            assert r.id_raw == "-3.5"
+            assert r.params_json == "\"x\""
+        }
+        .Notification => assert false
+        .Error(e) => assert false
+    }
+}
+
+test "parse_line classifies notifications without ids" {
+    assert is_notification("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert is_notification("{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}")
+    assert is_notification("{\"method\":\"nope\"}")
+    assert is_notification("{\"jsonrpc\":\"2.0\",\"method\":5}")
+    assert !is_notification("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+}
+
+test "parse_line reports parse and invalid-request errors like the reference server" {
+    assert parse_error("not json") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid JSON"}}"#
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":1") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid JSON"}}"#
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: trailing data after JSON value"}}"#
+    assert parse_error("[1,2,3]") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: expected a JSON object"}}"#
+    assert parse_error("\"hello\"") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: expected a JSON object"}}"#
+    assert parse_error("null") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: expected a JSON object"}}"#
+
+    // id must be a string, number or null; bad ids reply with a null id.
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: id must be a string, number, or null"}}"#
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: id must be a string, number, or null"}}"#
+
+    // jsonrpc is optional but must be "2.0" when present.
+    assert parse_error("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}") == r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request: jsonrpc must be \"2.0\""}}"#
+    assert parse_error("{\"jsonrpc\":2.0,\"id\":1,\"method\":\"ping\"}") == r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request: jsonrpc must be \"2.0\""}}"#
+    assert parse_error("{\"jsonrpc\":\"1.0\",\"method\":\"notifications/x\"}") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: jsonrpc must be \"2.0\""}}"#
+
+    // Missing or non-string method: notifications stay silent, requests get -32600.
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":1}") == r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request: missing method"}}"#
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":\"x\"}") == r#"{"jsonrpc":"2.0","id":"x","error":{"code":-32600,"message":"Invalid Request: missing method"}}"#
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":5}") == r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request: method must be a string"}}"#
+    assert parse_error("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":null}") == r#"{"jsonrpc":"2.0","id":"x","error":{"code":-32600,"message":"Invalid Request: method must be a string"}}"#
+}
+
+test "response builders emit compact exact JSON and escape strings" {
+    assert rpc_result("1", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    assert rpc_result("\"abc\"", "{\"ok\":true}") == "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{\"ok\":true}}"
+    assert rpc_result("null", "[]") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":[]}"
+
+    assert rpc_error("1", INVALID_PARAMS, "bad \"x\"\nline") == r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad \"x\"\nline"}}"#
+    assert rpc_error("null", METHOD_NOT_FOUND, "Method not found: foo/bar") == r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"Method not found: foo/bar"}}"#
+    assert rpc_error("\"a\"", INTERNAL_ERROR, "boom") == r#"{"jsonrpc":"2.0","id":"a","error":{"code":-32603,"message":"boom"}}"#
+    assert PARSE_ERROR == -32700
+    assert INVALID_REQUEST == -32600
+    assert METHOD_NOT_FOUND == -32601
+    assert INVALID_PARAMS == -32602
+    assert INTERNAL_ERROR == -32603
+    assert PROTOCOL_VERSION == "2025-06-18"
+
+    assert tool_result_json("hello \"world\"\nline2", false) == r#"{"content":[{"type":"text","text":"hello \"world\"\nline2"}],"isError":false}"#
+    assert tool_result_json("", true) == r#"{"content":[{"type":"text","text":""}],"isError":true}"#
+    assert tool_result("7", "failed", true) == r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"failed"}],"isError":true}}"#
+    assert text_result(req("8", "tools/call", "{}"), "ok", false) == r#"{"jsonrpc":"2.0","id":8,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}"#
+
+    assert initialize_result("srv", "1.2.3", "2025-06-18") == r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"srv","version":"1.2.3"}}"#
+    assert initialize_result("a\"b", "0.1", "v") == r#"{"protocolVersion":"v","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"a\"b","version":"0.1"}}"#
+}
+
+test "initialize, ping and tools/list responses follow MCP shapes" {
+    let with_version: str = initialize_response(
+        req("1", "initialize", "{\"protocolVersion\":\"2025-03-26\"}"),
+        "srv",
+        "0.1.0",
+        PROTOCOL_VERSION,
+    )
+    assert with_version == r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"srv","version":"0.1.0"}}}"#
+
+    let defaulted: str = initialize_response(req("2", "initialize", "null"), "srv", "0.1.0", PROTOCOL_VERSION)
+    assert defaulted == r#"{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"srv","version":"0.1.0"}}}"#
+
+    let empty_version: str = initialize_response(req("3", "initialize", "{\"protocolVersion\":\"\"}"), "srv", "0.1.0", "2024-11-05")
+    assert empty_version.contains("\"protocolVersion\":\"2024-11-05\"")
+    let non_string_version: str = initialize_response(req("4", "initialize", "{\"protocolVersion\":7}"), "srv", "0.1.0", "2024-11-05")
+    assert non_string_version.contains("\"protocolVersion\":\"2024-11-05\"")
+    let array_params: str = initialize_response(req("5", "initialize", "[1]"), "srv", "0.1.0", "2024-11-05")
+    assert array_params.contains("\"protocolVersion\":\"2024-11-05\"")
+    let bad_params: str = initialize_response(req("6", "initialize", "not json"), "srv", "0.1.0", "2024-11-05")
+    assert bad_params.contains("\"protocolVersion\":\"2024-11-05\"")
+
+    assert ping_response(req("7", "ping", "null")) == r#"{"jsonrpc":"2.0","id":7,"result":{}}"#
+    assert ping_response(req("\"p\"", "ping", "{}")) == r#"{"jsonrpc":"2.0","id":"p","result":{}}"#
+
+    assert tools_list_response(req("9", "tools/list", "null"), "[{\"name\":\"echo\"}]") == r#"{"jsonrpc":"2.0","id":9,"result":{"tools":[{"name":"echo"}]}}"#
+    assert tools_list_response(req("10", "tools/list", "null"), "[]") == r#"{"jsonrpc":"2.0","id":10,"result":{"tools":[]}}"#
+}
+
+test "parse_tool_call validates params, tool name and arguments" {
+    let tc: ToolCall = tool_call_ok("{\"name\":\"read_note\",\"arguments\":{\"path\":\"notes/A.md\",\"n\":1}}")
+    assert tc.name == "read_note"
+    assert tc.arguments_json == "{\"path\":\"notes/A.md\",\"n\":1}"
+
+    let no_args: ToolCall = tool_call_ok("{\"name\":\"list_tags\"}")
+    assert no_args.name == "list_tags"
+    assert no_args.arguments_json == "{}"
+
+    let null_args: ToolCall = tool_call_ok("{\"name\":\"list_tags\",\"arguments\":null}")
+    assert null_args.arguments_json == "{}"
+
+    let escaped_name: ToolCall = tool_call_ok("{\"name\":\"a\\\"b\",\"arguments\":{}}")
+    assert escaped_name.name == "a\"b"
+
+    assert tool_call_err("null") == "Invalid params: missing params"
+    assert tool_call_err("[]") == "Invalid params: expected an object"
+    assert tool_call_err("\"x\"") == "Invalid params: expected an object"
+    assert tool_call_err("5") == "Invalid params: expected an object"
+    assert tool_call_err("not json") == "Invalid params: malformed params"
+    assert tool_call_err("{\"name\":\"x\"} trailing") == "Invalid params: malformed params"
+    assert tool_call_err("{}") == "Invalid params: missing tool name"
+    assert tool_call_err("{\"name\":5}") == "Invalid params: tool name must be a string"
+    assert tool_call_err("{\"name\":\"x\",\"arguments\":[1]}") == "arguments must be a JSON object"
+    assert tool_call_err("{\"name\":\"x\",\"arguments\":\"str\"}") == "arguments must be a JSON object"
+    assert tool_call_err("{\"name\":\"x\",\"arguments\":3}") == "arguments must be a JSON object"
+}
+
+test "take_lines splits complete newline-terminated lines and keeps the partial tail" {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending.push_str("one\ntwo\npart")
+    let first: Vec<str> = take_lines(mut pending)
+    assert first.len() == 2
+    assert first[0] == "one"
+    assert first[1] == "two"
+    assert pending_text(pending) == "part"
+
+    pending.push_str("ial\n\nlast")
+    let second: Vec<str> = take_lines(mut pending)
+    assert second.len() == 2
+    assert second[0] == "partial"
+    assert second[1] == ""
+    assert pending.len() == 4
+
+    pending.push_str("\n")
+    let third: Vec<str> = take_lines(mut pending)
+    assert third.len() == 1
+    assert third[0] == "last"
+    assert pending.len() == 0
+
+    let empty: Vec<str> = take_lines(mut pending)
+    assert empty.len() == 0
+}
+
+priv fn serve_line(line: str) -> str {
+    match parse_line(line) {
+        .Request(r) => {
+            if r.method == "ping" {
+                ping_response(r)
+            } else if r.method == "initialize" {
+                initialize_response(r, "test-server", "0.9.0", PROTOCOL_VERSION)
+            } else if r.method == "tools/call" {
+                match parse_tool_call(r.params_json) {
+                    .Ok(tc) => {
+                        if tc.name == "echo" {
+                            text_result(r, "echo:${tc.arguments_json}", false)
+                        } else {
+                            rpc_error(r.id_raw, INVALID_PARAMS, "Unknown tool: ${tc.name}")
+                        }
+                    }
+                    .Invalid(message) => rpc_error(r.id_raw, INVALID_PARAMS, message)
+                }
+            } else {
+                rpc_error(r.id_raw, METHOD_NOT_FOUND, "Method not found: ${r.method}")
+            }
+        }
+        .Notification => ""
+        .Error(response) => response
+    }
+}
+
+test "serve_stdio writes responses for complete and unterminated lines and skips notifications" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n   \n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\nnot json\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"k\":\"v\"}}}")
+        let rc: u8 = serve_stdio({ line => serve_line(line) })
+        assert rc == 0
+        let out: str = captured_stdout()
+        assert out == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"test-server\",\"version\":\"0.9.0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: invalid JSON\"}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echo:{\\\"k\\\":\\\"v\\\"}\"}],\"isError\":false}}\n"
+    }
+}
+
+test "serve_stdio handles empty input" {
+    provide { std.sys.Stdio.Capture } {
+        let rc: u8 = serve_stdio({ line => serve_line(line) })
+        assert rc == 0
+        let out: str = captured_stdout()
+        assert out == ""
+    }
+}

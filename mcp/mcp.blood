@@ -1,0 +1,449 @@
+namespace mcp
+
+// A small, dependency-free Model Context Protocol (MCP) stdio SDK for Blood.
+//
+// It speaks newline-delimited JSON-RPC 2.0 over stdin/stdout: one JSON message per line,
+// diagnostics on stderr only. Pure protocol helpers (parsing, response builders, tool-call
+// extraction) use no host services; only `serve_stdio` needs `std.sys.Stdio`.
+
+/// MCP protocol revision used when a server has no better default and the client does not
+/// request one.
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+
+/// JSON-RPC 2.0 error codes.
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+
+/// A validated JSON-RPC request (a message with an `id` member).
+///
+/// `id_raw` is the exact JSON token of `id` (`1`, `"abc"`, `null`), so responses echo string
+/// and number ids byte-for-byte. `params_json` is the raw JSON of `params` when present, or
+/// `"null"` when the member is absent (JSON `null` params are indistinguishable and are
+/// treated as absent).
+pub struct Request {
+    pub id_raw: str
+    pub method: str
+    pub params_json: str
+}
+
+/// The result of `parse_line`: a request to answer, a notification to ignore, or a complete
+/// JSON-RPC error response line to write back.
+pub enum Parsed {
+    Request(Request)
+    Notification
+    Error(str)
+}
+
+/// The tool name and raw JSON object of `arguments` extracted from `tools/call` params.
+/// `arguments_json` is `"{}"` when `arguments` is absent or `null`.
+pub struct ToolCall {
+    pub name: str
+    pub arguments_json: str
+}
+
+/// Outcome of `parse_tool_call`.
+///
+/// `Invalid(message)` carries a ready-to-send message. Messages beginning with
+/// `"Invalid params:"` are JSON-RPC protocol errors (reply with `rpc_error(id, INVALID_PARAMS,
+/// message)`); the one tool-level case — a present `arguments` value that is not an object —
+/// carries `"arguments must be a JSON object"`, which callers should return as a tool result
+/// with `isError: true` via `tool_result(id, message, true)`.
+pub enum ToolCallParse {
+    Ok(ToolCall)
+    Invalid(str)
+}
+
+// ---------- JSON rendering ----------
+
+fn finish_json(out: std.bytes.Bytes) -> str {
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn rpc_result(id_raw: str, result_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + result_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_str("}")
+    finish_json(out)
+}
+
+pub fn rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128 + message.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    finish_json(out)
+}
+
+/// MCP `CallToolResult` content: one text block plus `isError`.
+pub fn tool_result_json(text: str, is_error: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}")
+    finish_json(out)
+}
+
+/// JSON-RPC response whose result is `tool_result_json(text, is_error)`.
+pub fn tool_result(id_raw: str, text: str, is_error: bool) -> str {
+    rpc_result(id_raw, tool_result_json(text, is_error))
+}
+
+/// Tool result response for an already-parsed `Request`.
+pub fn text_result(req: Request, text: str, is_error: bool) -> str {
+    tool_result(req.id_raw, text, is_error)
+}
+
+/// MCP `initialize` result JSON advertising the `tools` capability (without list changes).
+pub fn initialize_result(server_name: str, server_version: str, protocol_version: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"protocolVersion\":")
+    std.json.push_str(mut out, protocol_version)
+    out.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    std.json.push_str(mut out, server_name)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, server_version)
+    out.push_str("}}")
+    finish_json(out)
+}
+
+fn requested_protocol_version(params_json: str) -> Option<str> {
+    let src: Vec<u8> = std.bytes.of_str(params_json)
+    let params: std.json.Cursor = std.json.Cursor.new(src.view_of())
+    let pk: std.json.Kind = params.kind() catch { std.json.Bad { .. } => return .None }
+    if !(pk is .Object) {
+        return .None
+    }
+    let pv: Option<str> = params.opt_str("protocolVersion") catch { std.json.Bad { .. } => return .None }
+    match pv {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+/// Answers `initialize`: echoes the client's non-empty string `params.protocolVersion`, or
+/// `default_protocol` when it is missing, empty or not a string.
+pub fn initialize_response(
+    req: Request,
+    server_name: str,
+    server_version: str,
+    default_protocol: str,
+) -> str {
+    let version: str = match requested_protocol_version(req.params_json) {
+        .Some(v) => v
+        .None => default_protocol.clone()
+    }
+    rpc_result(req.id_raw, initialize_result(server_name, server_version, version))
+}
+
+/// Answers `ping` with an empty object result.
+pub fn ping_response(req: Request) -> str {
+    rpc_result(req.id_raw, "{}")
+}
+
+/// Answers `tools/list`. `tools_json` must be a JSON array of tool descriptors.
+pub fn tools_list_response(req: Request, tools_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16 + tools_json.len())
+    out.push_str("{\"tools\":")
+    out.push_str(tools_json)
+    out.push_str("}")
+    rpc_result(req.id_raw, finish_json(out))
+}
+
+// ---------- request parsing ----------
+
+/// Parses and validates one JSON-RPC message line (already trimmed by the caller).
+///
+/// A message is a request when it has an `id` member, a notification when it has none.
+/// `jsonrpc` is optional but, when present, must be the string `"2.0"`. Arrays (batches) are
+/// rejected as invalid requests; trailing data and malformed JSON are parse errors. Error
+/// variants carry a complete JSON-RPC error response line, so a server can write them back
+/// as-is. Notifications (`.Notification`) must not be answered.
+pub fn parse_line(line: str) -> Parsed {
+    let src_vec: Vec<u8> = std.bytes.of_str(line)
+    let src: [u8] = src_vec.view_of()
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let kind: std.json.Kind = root.kind() catch {
+        std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+    if !(kind is .Object) {
+        return .Error(rpc_error("null", INVALID_REQUEST, "Invalid Request: expected a JSON object"))
+    }
+    let scan: std.json.Cursor = root
+    scan.skip_value() catch {
+        std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+    if !scan.at_end() {
+        return .Error(rpc_error("null", PARSE_ERROR, "Parse error: trailing data after JSON value"))
+    }
+
+    let id_field: Option<std.json.Cursor> = root.get_field("id") catch {
+        std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+    let has_id: bool = id_field.is_some()
+    let id_raw: str = "null"
+    if id_field is .Some(idc) {
+        let ik: std.json.Kind = idc.kind() catch {
+            std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+        }
+        if ik is .Str || ik is .Number || ik is .Null {
+            let raw_id: [u8] = idc.raw() catch {
+                std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+            }
+            let owned_id: str = std.text.from_utf8_slice(raw_id) catch { std.Malformed { .. } => "null" }
+            id_raw = owned_id
+        } else {
+            return .Error(rpc_error(
+                "null",
+                INVALID_REQUEST,
+                "Invalid Request: id must be a string, number, or null",
+            ))
+        }
+    }
+    let reply_id: str = if has_id { id_raw.clone() } else { "null" }
+
+    let jrpc_field: Option<std.json.Cursor> = root.get_field("jsonrpc") catch {
+        std.json.Bad { .. } => return .Error(rpc_error(reply_id, PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+    if jrpc_field is .Some(jc) {
+        let jk: std.json.Kind = jc.kind() catch {
+            std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+        }
+        if !(jk is .Str) {
+            return .Error(rpc_error(
+                reply_id,
+                INVALID_REQUEST,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            ))
+        }
+        let jv: str = jc.as_str() catch {
+            std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+        }
+        if jv != "2.0" {
+            return .Error(rpc_error(
+                reply_id,
+                INVALID_REQUEST,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            ))
+        }
+    }
+
+    let method_field: Option<std.json.Cursor> = root.get_field("method") catch {
+        std.json.Bad { .. } => return .Error(rpc_error(reply_id, PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+    if method_field.is_none() {
+        if has_id {
+            return .Error(rpc_error(reply_id, INVALID_REQUEST, "Invalid Request: missing method"))
+        }
+        return .Notification
+    }
+    let mc: std.json.Cursor = match method_field {
+        .Some(c) => c
+        .None => return .Notification
+    }
+    let mk: std.json.Kind = mc.kind() catch {
+        std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+    if !(mk is .Str) {
+        if has_id {
+            return .Error(rpc_error(
+                reply_id,
+                INVALID_REQUEST,
+                "Invalid Request: method must be a string",
+            ))
+        }
+        return .Notification
+    }
+    let method: str = mc.as_str() catch {
+        std.json.Bad { .. } => return .Error(rpc_error("null", PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+
+    if !has_id {
+        return .Notification
+    }
+
+    let params_field: Option<std.json.Cursor> = root.get_field("params") catch {
+        std.json.Bad { .. } => return .Error(rpc_error(id_raw, PARSE_ERROR, "Parse error: invalid JSON"))
+    }
+    let params_json: str = match params_field {
+        .Some(pc) => {
+            let raw: [u8] = pc.raw() catch {
+                std.json.Bad { .. } => return .Error(rpc_error(id_raw, PARSE_ERROR, "Parse error: invalid JSON"))
+            }
+            std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => return .Error(rpc_error(id_raw, PARSE_ERROR, "Parse error: invalid JSON"))
+            }
+        }
+        .None => "null"
+    }
+    .Request(Request { id_raw: id_raw, method: method, params_json: params_json })
+}
+
+/// Extracts the tool name and argument object from `tools/call` params JSON.
+///
+/// `params_json` must be an object with a string `name`; `arguments` may be absent or `null`
+/// (yielding `"{}"`) or an object (kept byte-for-byte). Anything else is invalid and returns a
+/// message; see `ToolCallParse` for how to map the message back to a JSON-RPC error or a
+/// tool-level error.
+pub fn parse_tool_call(params_json: str) -> ToolCallParse {
+    let src: Vec<u8> = std.bytes.of_str(params_json)
+    let pc: std.json.Cursor = std.json.Cursor.new(src.view_of())
+    let pk: std.json.Kind = pc.kind() catch {
+        std.json.Bad { .. } => return .Invalid("Invalid params: malformed params")
+    }
+    if pk is .Null {
+        return .Invalid("Invalid params: missing params")
+    }
+    if !(pk is .Object) {
+        return .Invalid("Invalid params: expected an object")
+    }
+    let scan: std.json.Cursor = pc
+    scan.skip_value() catch {
+        std.json.Bad { .. } => return .Invalid("Invalid params: malformed params")
+    }
+    if !scan.at_end() {
+        return .Invalid("Invalid params: malformed params")
+    }
+
+    let name_field: Option<std.json.Cursor> = pc.get_field("name") catch {
+        std.json.Bad { .. } => return .Invalid("Invalid params: malformed params")
+    }
+    let name: str = match name_field {
+        .Some(nc) => {
+            let nk: std.json.Kind = nc.kind() catch {
+                std.json.Bad { .. } => return .Invalid("Invalid params: malformed params")
+            }
+            if !(nk is .Str) {
+                return .Invalid("Invalid params: tool name must be a string")
+            }
+            nc.as_str() catch {
+                std.json.Bad { .. } => return .Invalid("Invalid params: malformed tool name")
+            }
+        }
+        .None => return .Invalid("Invalid params: missing tool name")
+    }
+
+    let args_field: Option<std.json.Cursor> = pc.get_field("arguments") catch {
+        std.json.Bad { .. } => return .Invalid("Invalid params: malformed params")
+    }
+    let arguments_json: str = match args_field {
+        .Some(ac) => {
+            let ak: std.json.Kind = ac.kind() catch {
+                std.json.Bad { .. } => return .Invalid("Invalid params: malformed arguments")
+            }
+            if ak is .Object {
+                let raw: [u8] = ac.raw() catch {
+                    std.json.Bad { .. } => return .Invalid("Invalid params: malformed arguments")
+                }
+                std.text.from_utf8_slice(raw) catch {
+                    std.Malformed { .. } => return .Invalid("Invalid params: malformed arguments")
+                }
+            } else if ak is .Null {
+                "{}"
+            } else {
+                // Structurally valid tool call with a non-object arguments value: the server
+                // reports this as a tool result error rather than a JSON-RPC error.
+                return .Invalid("arguments must be a JSON object")
+            }
+        }
+        .None => "{}"
+    }
+    .Ok(ToolCall { name: name, arguments_json: arguments_json })
+}
+
+// ---------- stdio transport ----------
+
+/// Removes and returns every complete `\n`-terminated line from `pending`. Bytes after the
+/// last newline stay buffered for the next chunk; a lone `\n` yields an empty line. Invalid
+/// UTF-8 in a line decodes as `"!"`.
+pub fn take_lines(mut pending: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = []
+    let consumed: u64 = 0
+    {
+        let view: [u8] = pending.view_of()
+        let at: u64 = 0
+        while at < view.len() {
+            if view[at] == 10u8 {
+                let raw_line: [u8] = view[consumed..at]
+                let decoded: str = std.text.from_utf8_slice(raw_line) catch { std.Malformed { .. } => "!" }
+                lines.push(decoded)
+                consumed = at + 1
+            }
+            at += 1
+        }
+    }
+    if consumed > 0 {
+        pending.consume(consumed)
+    }
+    lines
+}
+
+fn write_response(response: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$response\n")) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Serves newline-delimited JSON-RPC over standard input/output until EOF.
+///
+/// Reads chunks into a pending buffer, splits out every complete `\n`-terminated line, trims
+/// surrounding whitespace, skips blank lines, and calls `handler(line)` for each remaining
+/// line. A non-empty response is written followed by `\n`; an empty response is skipped (for
+/// notifications). A final unterminated line at EOF is still handled. Returns 0 after a clean
+/// EOF or a stdout write failure, and 1 when reading stdin fails (after a stderr diagnostic).
+pub fn serve_stdio(handler: str -> str) -> u8 needs { std.sys.Stdio } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let eof: bool = false
+    while !eof {
+        chunk.clear()
+        let got: u64 = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("mcp: failed to read stdin")
+                return 1
+            }
+        }
+        if got == 0 {
+            eof = true
+            continue
+        }
+        pending.push_bytes(chunk.view_of())
+
+        let lines: Vec<str> = take_lines(mut pending)
+        for line_text in lines {
+            let trimmed: str = line_text.trim()
+            if trimmed.len() == 0 {
+                continue
+            }
+            let response: str = handler(trimmed)
+            if response.len() == 0 {
+                continue
+            }
+            if !write_response(response) {
+                return 0
+            }
+        }
+    }
+
+    if pending.len() > 0 {
+        let tail: str = pending.to_str() catch { std.Malformed { .. } => "!" }
+        let trimmed: str = tail.trim()
+        if trimmed.len() > 0 {
+            let response: str = handler(trimmed)
+            if response.len() > 0 {
+                let _ = write_response(response)
+            }
+        }
+    }
+    0u8
+}
