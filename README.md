@@ -1,5 +1,7 @@
 # blood-mcp
 
+[![BloodPkg](https://bloodpkg.org/badge/0xzknw/blood-mcp.svg)](https://bloodpkg.org/pkg/0xzknw/blood-mcp/)
+
 A small, reusable **Model Context Protocol (MCP) stdio SDK** for Blood 0.0.19. It provides
 the protocol layer a native MCP server needs — newline-delimited JSON-RPC 2.0 parsing,
 validation, response builders, tool-call argument extraction and a robust stdin/stdout
